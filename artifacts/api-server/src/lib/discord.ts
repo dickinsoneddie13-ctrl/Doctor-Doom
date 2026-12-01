@@ -11,7 +11,6 @@ import {
   PermissionsBitField,
   Routes,
   SlashCommandBuilder,
-  StringSelectMenuBuilder,
   TextInputBuilder,
   TextInputStyle,
   type ButtonInteraction,
@@ -28,24 +27,6 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { logger } from "./logger";
-
-const ROLE_OPTIONS = [
-  {
-    label: "Vanguard (Tanque)",
-    value: "Vanguard",
-    emoji: { name: "vanguard2", id: "1552903419566497903" },
-  },
-  {
-    label: "Duelist (DPS)",
-    value: "Duelist",
-    emoji: { name: "duelist2", id: "1552903434728906752" },
-  },
-  {
-    label: "Strategist (Soporte)",
-    value: "Strategist",
-    emoji: { name: "strategist2", id: "1552903394837143643" },
-  },
-] as const;
 
 const ALLOWED_CHANNEL_IDS = new Set([
   "1553938625110999140",
@@ -71,6 +52,31 @@ const ACCESS_DENIED_MESSAGE = "No tienes permisos para usar este bot.";
 
 const ROLE_ORDER = ["Vanguard", "Duelist", "Strategist"] as const;
 type CharacterRole = (typeof ROLE_ORDER)[number];
+const ROLE_PRESENTATION: Record<
+  CharacterRole,
+  { label: string; upperLabel: string; emoji: { name: string; id: string } }
+> = {
+  Vanguard: {
+    label: "Vanguardia",
+    upperLabel: "VANGUARDIA",
+    emoji: { name: "vanguard2", id: "1552903419566497903" },
+  },
+  Duelist: {
+    label: "Duelista",
+    upperLabel: "DUELISTA",
+    emoji: { name: "duelist2", id: "1552903434728906752" },
+  },
+  Strategist: {
+    label: "Estratega",
+    upperLabel: "ESTRATEGA",
+    emoji: { name: "strategist2", id: "1552903394837143643" },
+  },
+};
+const ROLE_BUTTON_STYLES: Record<CharacterRole, ButtonStyle> = {
+  Vanguard: ButtonStyle.Primary,
+  Duelist: ButtonStyle.Danger,
+  Strategist: ButtonStyle.Success,
+};
 
 type CharacterOption = {
   name: string;
@@ -260,7 +266,7 @@ const CHARACTERS_LIST: Record<CharacterRole, CharacterOption[]> = {
 
 const MAX_PLAYERS = 12;
 const TEMPORARY_BOT_MESSAGE_MS = 30_000;
-const CHARACTER_OPTIONS_PER_MENU = 25;
+const CHARACTERS_PER_PAGE = 8;
 const ATTACHED_ASSETS_DIR = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
   "../../../attached_assets",
@@ -310,18 +316,70 @@ export const NOAFK_COMMAND = new SlashCommandBuilder()
   .setName("noafk")
   .setDescription("Muestra métodos para evitar desconectarte por AFK")
   .toJSON();
+export const HORARIOS_COMMAND = new SlashCommandBuilder()
+  .setName("horarios")
+  .setDescription("Muestra la hora actual de los servidores por región para farmeo")
+  .toJSON();
 export const BOT_SLASH_COMMANDS = [
   START_COMMAND,
   CHANGE_ROLE_COMMAND,
   STOP_COMMAND,
   NOAFK_COMMAND,
+  HORARIOS_COMMAND,
+] as const;
+const GUILD_SLASH_COMMANDS = BOT_SLASH_COMMANDS.filter(
+  (command) => command.name !== "horarios",
+);
+
+const SERVER_TIME_REGIONS = [
+  { city: "São Paulo", timeZone: "America/Sao_Paulo", flag: "🇧🇷" },
+  { city: "Varsovia", timeZone: "Europe/Warsaw", flag: "🇵🇱" },
+  { city: "Dammam", timeZone: "Asia/Riyadh", flag: "🇸🇦" },
+  { city: "Singapur", timeZone: "Asia/Singapore", flag: "🇸🇬" },
+  { city: "Tokyo", timeZone: "Asia/Tokyo", flag: "🇯🇵" },
+  { city: "Sydney", timeZone: "Australia/Sydney", flag: "🇦🇺" },
 ] as const;
 
+function getRegionTime(date: Date, timeZone: string) {
+  const parts = new Intl.DateTimeFormat("en-GB", {
+    timeZone,
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+  }).formatToParts(date);
+  const hourValue = parts.find((part) => part.type === "hour")?.value;
+  const minuteValue = parts.find((part) => part.type === "minute")?.value;
+  if (hourValue === undefined || minuteValue === undefined) {
+    throw new Error(`Could not format local time for ${timeZone}`);
+  }
+
+  const hour = Number(hourValue);
+  return {
+    hour,
+    formatted: `${hourValue}:${minuteValue}`,
+  };
+}
+
+function buildSchedulesEmbed() {
+  const now = new Date();
+  const description = SERVER_TIME_REGIONS.map((region) => {
+    const localTime = getRegionTime(now, region.timeZone);
+    const status = localTime.hour >= 1 && localTime.hour < 7 ? "🟢" : "🔴";
+    return `${status} ${region.flag} **${region.city}:** ${localTime.formatted}`;
+  }).join("\n");
+
+  return new EmbedBuilder()
+    .setColor(0x3498db)
+    .setTitle("Servidor Regiones Tiempo")
+    .setDescription(description);
+}
+
 type PendingRegistration = {
-  role: string;
+  role?: CharacterRole;
   createdAt: number;
   mode: "register" | "change";
-  voiceChannelId?: string;
+  flowId: string;
+  voiceChannelId: string;
 };
 
 export type PlayerRegistration = {
@@ -405,7 +463,9 @@ async function getGuildMember(guildId: string, userId: string) {
   }
 }
 
-function isPendingValid(pending: PendingRegistration | undefined) {
+function isPendingValid(
+  pending: PendingRegistration | undefined,
+): pending is PendingRegistration {
   return Boolean(pending && Date.now() - pending.createdAt < 5 * 60 * 1000);
 }
 
@@ -487,101 +547,229 @@ function buildRegistrationPanel(voiceChannelId: string) {
   return new ActionRowBuilder<ButtonBuilder>().addComponents(button);
 }
 
-function buildRoleMenu(
+function getAvailablePlayerSlots(
+  guildId: string,
+  voiceChannelId: string,
   userId: string,
-  mode: PendingRegistration["mode"],
-  voiceChannelId?: string,
 ) {
-  const menu = new StringSelectMenuBuilder()
-    .setCustomId(
-      `mvr:role:${userId}:${mode}${voiceChannelId ? `:${voiceChannelId}` : ""}`,
-    )
-    .setPlaceholder("Elige tu rol")
-    .addOptions(
-      ROLE_OPTIONS.map((option) => ({
-        label: option.label,
-        value: option.value,
-        emoji: option.emoji,
-      })),
-    );
-
-  return new ActionRowBuilder<StringSelectMenuBuilder>().addComponents(menu);
+  const session = farmingSessions.get(
+    farmingSessionKey(guildId, voiceChannelId),
+  );
+  const playersAlreadyCounted = session
+    ? getSessionPlayerCount(session, userId)
+    : getChannelRegistrations(guildId, voiceChannelId).filter(
+        (registration) => registration.discordUserId !== userId,
+      ).length;
+  return Math.max(0, MAX_PLAYERS - playersAlreadyCounted);
 }
 
-function buildCharacterMenus(
+function getOccupiedCharacters(
+  guildId: string,
+  voiceChannelId: string,
+  excludingUserId: string,
+) {
+  return new Set(
+    getChannelRegistrations(guildId, voiceChannelId)
+      .filter((registration) => registration.discordUserId !== excludingUserId)
+      .map((registration) => registration.character),
+  );
+}
+
+function getSortedCharacters(role: CharacterRole) {
+  return [...CHARACTERS_LIST[role]].sort((left, right) =>
+    left.name.localeCompare(right.name, "es"),
+  );
+}
+
+function getRoleAvailability(
+  role: CharacterRole,
+  guildId: string,
+  voiceChannelId: string,
+  userId: string,
+  mode: PendingRegistration["mode"],
+) {
+  const occupiedCharacters = getOccupiedCharacters(
+    guildId,
+    voiceChannelId,
+    userId,
+  );
+  const availableCharacters = getSortedCharacters(role).filter(
+    (character) => !occupiedCharacters.has(character.value),
+  ).length;
+  if (mode === "change") return availableCharacters;
+  return Math.min(
+    getAvailablePlayerSlots(guildId, voiceChannelId, userId),
+    availableCharacters,
+  );
+}
+
+function buildRoleSelectionEmbed(
+  userId: string,
+  avatarUrl: string,
+  guildId: string,
+  voiceChannelId: string,
+  mode: PendingRegistration["mode"],
+) {
+  const roleLines = ROLE_ORDER.map((role) => {
+    const presentation = ROLE_PRESENTATION[role];
+    const available = getRoleAvailability(
+      role,
+      guildId,
+      voiceChannelId,
+      userId,
+      mode,
+    );
+    return `<:${presentation.emoji.name}:${presentation.emoji.id}> • **${presentation.label}** (${available} disponibles)`;
+  }).join("\n");
+
+  return new EmbedBuilder()
+    .setColor(0x2b2d31)
+    .setTitle("⚔️ • Elige tu Rol")
+    .setThumbnail(avatarUrl)
+    .setDescription(
+      `<@${userId}>, por favor selecciona el rol con el que deseas jugar.\n\n` +
+        `${roleLines}\n\n` +
+        "*Los roles sin cupo disponible aparecerán deshabilitados.*",
+    );
+}
+
+function buildRoleButtons(
+  flowId: string,
   userId: string,
   guildId: string,
-  role: string,
+  voiceChannelId: string,
   mode: PendingRegistration["mode"],
-  voiceChannelId?: string,
 ) {
-  const characters = CHARACTERS_LIST[role as CharacterRole] ?? [];
-  const guild = client?.guilds.cache.get(guildId);
-  const guildCharacterEmojis = characterEmojisByGuild.get(guildId);
-  const pages: ActionRowBuilder<StringSelectMenuBuilder>[] = [];
+  const buttons = ROLE_ORDER.map((role) => {
+    const presentation = ROLE_PRESENTATION[role];
+    const available = getRoleAvailability(
+      role,
+      guildId,
+      voiceChannelId,
+      userId,
+      mode,
+    );
+    return new ButtonBuilder()
+      .setCustomId(`mvr:role:${flowId}:${role}`)
+      .setLabel(presentation.label)
+      .setEmoji(presentation.emoji)
+      .setStyle(ROLE_BUTTON_STYLES[role])
+      .setDisabled(mode === "register" && available <= 0);
+  });
 
-  for (
-    let page = 0;
-    page < characters.length;
-    page += CHARACTER_OPTIONS_PER_MENU
-  ) {
-    const pageCharacters = characters.slice(
-      page,
-      page + CHARACTER_OPTIONS_PER_MENU,
-    );
-    const pageNumber = Math.floor(page / CHARACTER_OPTIONS_PER_MENU) + 1;
-    const totalPages = Math.ceil(
-      characters.length / CHARACTER_OPTIONS_PER_MENU,
-    );
-    const menu = new StringSelectMenuBuilder()
-      .setCustomId(
-        `mvr:character:${userId}:${mode}:${pageNumber}${voiceChannelId ? `:${voiceChannelId}` : ""}`,
-      )
-      .setPlaceholder(
-        totalPages > 1
-          ? `Elige tu personaje (${pageNumber}/${totalPages})`
-          : "Elige tu personaje",
-      )
-      .addOptions(
-        pageCharacters.map((character) => {
-          const globalEmoji =
-            globalCharacterEmojis.get(character.value) ??
-            (character.emojiId
-              ? { id: character.emojiId, name: character.emojiName }
-              : undefined);
-          const guildEmoji = guildCharacterEmojis?.get(character.value);
-          const configuredEmojiInGuild =
-            character.emojiId && guild?.emojis.cache.has(character.emojiId)
-              ? {
-                  id: character.emojiId,
-                  name: character.emojiName,
-                  animated: guild.emojis.cache.get(character.emojiId)?.animated,
-                }
-              : undefined;
-          const resolvedEmoji =
-            globalEmoji ??
-            guildEmoji ??
-            configuredEmojiInGuild;
-          return {
-            label: character.name,
-            value: character.value,
-            emoji: resolvedEmoji
-              ? {
-                  id: resolvedEmoji.id,
-                  name: resolvedEmoji.name,
-                  ...(resolvedEmoji.animated ? { animated: true } : {}),
-                }
-              : character.fallbackEmoji,
-          };
-        }),
-      );
+  return [new ActionRowBuilder<ButtonBuilder>().addComponents(buttons)];
+}
 
-    pages.push(
-      new ActionRowBuilder<StringSelectMenuBuilder>().addComponents(menu),
+function resolveCharacterEmoji(character: CharacterOption) {
+  return (
+    globalCharacterEmojis.get(character.value) ??
+    (character.emojiId
+      ? { id: character.emojiId, name: character.emojiName }
+      : undefined)
+  );
+}
+
+function buildCharacterSelectionEmbed(
+  userId: string,
+  role: CharacterRole,
+  page: number,
+  totalPages: number,
+) {
+  const presentation = ROLE_PRESENTATION[role];
+  return new EmbedBuilder()
+    .setColor(0x00d2ff)
+    .setTitle(
+      `<:${presentation.emoji.name}:${presentation.emoji.id}> • ${presentation.upperLabel} — SELECCIÓN DE PERSONAJE`,
+    )
+    .setDescription(
+      `<@${userId}>, elige tu personaje para el rol **${presentation.label}**.\n` +
+        `Página \`${page} de ${totalPages}\` • *Los personajes ocupados aparecen deshabilitados en gris.*`,
     );
+}
+
+function buildCharacterSelectionComponents(
+  flowId: string,
+  userId: string,
+  guildId: string,
+  voiceChannelId: string,
+  role: CharacterRole,
+  requestedPage: number,
+) {
+  const characters = getSortedCharacters(role);
+  const totalPages = Math.max(1, Math.ceil(characters.length / CHARACTERS_PER_PAGE));
+  const page = Math.min(Math.max(requestedPage, 1), totalPages);
+  const pageCharacters = characters.slice(
+    (page - 1) * CHARACTERS_PER_PAGE,
+    page * CHARACTERS_PER_PAGE,
+  );
+  const occupiedCharacters = getOccupiedCharacters(
+    guildId,
+    voiceChannelId,
+    userId,
+  );
+  const rows: ActionRowBuilder<ButtonBuilder>[] = [];
+
+  for (let index = 0; index < pageCharacters.length; index += 3) {
+    const rowButtons = pageCharacters
+      .slice(index, index + 3)
+      .map((character) => {
+        const occupied = occupiedCharacters.has(character.value);
+        const button = new ButtonBuilder()
+          .setCustomId(
+            `mvr:character:${flowId}:${encodeURIComponent(character.value)}`,
+          )
+          .setLabel(character.name)
+          .setStyle(occupied ? ButtonStyle.Secondary : ButtonStyle.Primary)
+          .setDisabled(occupied);
+        const emoji = resolveCharacterEmoji(character);
+        button.setEmoji(
+          emoji
+            ? {
+                id: emoji.id,
+                name: emoji.name,
+                ...(emoji.animated ? { animated: true } : {}),
+              }
+            : character.fallbackEmoji,
+        );
+        return button;
+      });
+    rows.push(new ActionRowBuilder<ButtonBuilder>().addComponents(rowButtons));
   }
 
-  return pages;
+  rows.push(
+    new ActionRowBuilder<ButtonBuilder>().addComponents(
+      new ButtonBuilder()
+        .setCustomId(`mvr:page:${flowId}:${page - 1}`)
+        .setLabel("◀ Anterior")
+        .setStyle(ButtonStyle.Secondary)
+        .setDisabled(page === 1),
+      new ButtonBuilder()
+        .setCustomId(`mvr:page:${flowId}:${page}`)
+        .setLabel(`${page} / ${totalPages}`)
+        .setStyle(ButtonStyle.Secondary)
+        .setDisabled(true),
+      new ButtonBuilder()
+        .setCustomId(`mvr:page:${flowId}:${page + 1}`)
+        .setLabel("▶ Siguiente")
+        .setStyle(ButtonStyle.Secondary)
+        .setDisabled(page === totalPages),
+    ),
+  );
+  rows.push(
+    new ActionRowBuilder<ButtonBuilder>().addComponents(
+      new ButtonBuilder()
+        .setCustomId(`mvr:back:${flowId}`)
+        .setLabel("⬅️ Roles")
+        .setStyle(ButtonStyle.Secondary),
+    ),
+  );
+
+  return {
+    page,
+    totalPages,
+    embed: buildCharacterSelectionEmbed(userId, role, page, totalPages),
+    components: rows,
+  };
 }
 
 function findExistingCharacterEmoji(guild: Guild, character: CharacterOption) {
@@ -736,9 +924,8 @@ async function syncCharacterEmojisAcrossGuilds(guilds: Guild[]) {
 
 function buildRegistrationModal(
   userId: string,
-  role: string,
+  flowId: string,
   character: string,
-  voiceChannelId?: string,
 ) {
   const gameId = new TextInputBuilder()
     .setCustomId("game_id")
@@ -750,9 +937,7 @@ function buildRegistrationModal(
     .setRequired(true);
 
   return new ModalBuilder()
-    .setCustomId(
-      `mvr:submit:${userId}:${encodeURIComponent(role)}:${encodeURIComponent(character)}:${voiceChannelId ?? ""}`,
-    )
+    .setCustomId(`mvr:submit:${userId}:${flowId}:${encodeURIComponent(character)}`)
     .setTitle("Registro de Marvel Rivals")
     .addComponents(new ActionRowBuilder<TextInputBuilder>().addComponents(gameId));
 }
@@ -1102,11 +1287,31 @@ async function beginRegistration(
     return false;
   }
 
+  const flowId = interaction.id;
+  pendingRegistrations.set(pendingKey(guildId, interaction.user.id), {
+    createdAt: Date.now(),
+    mode: "register",
+    flowId,
+    voiceChannelId: voiceChannel.id,
+  });
   await interaction.editReply({
-    content: "Primero selecciona el rol que vas a jugar:",
-    components: [
-      buildRoleMenu(interaction.user.id, "register", voiceChannel.id),
+    content: "",
+    embeds: [
+      buildRoleSelectionEmbed(
+        interaction.user.id,
+        interaction.user.displayAvatarURL(),
+        guildId,
+        voiceChannel.id,
+        "register",
+      ),
     ],
+    components: buildRoleButtons(
+      flowId,
+      interaction.user.id,
+      guildId,
+      voiceChannel.id,
+      "register",
+    ),
   });
   return true;
 }
@@ -1322,6 +1527,23 @@ async function handleButtonInteraction(interaction: ButtonInteraction) {
     return;
   }
 
+  if (interaction.customId.startsWith("mvr:role:")) {
+    await handleRoleButton(interaction);
+    return;
+  }
+  if (interaction.customId.startsWith("mvr:page:")) {
+    await handleCharacterPageButton(interaction);
+    return;
+  }
+  if (interaction.customId.startsWith("mvr:back:")) {
+    await handleBackToRolesButton(interaction);
+    return;
+  }
+  if (interaction.customId.startsWith("mvr:character:")) {
+    await handleCharacterButton(interaction);
+    return;
+  }
+
   const isLegacyRegisterButton = interaction.customId === "mvr:register";
   const voiceChannelId = interaction.customId.startsWith(sessionButtonPrefix)
     ? interaction.customId.slice(sessionButtonPrefix.length)
@@ -1430,66 +1652,210 @@ async function handleButtonInteraction(interaction: ButtonInteraction) {
   await beginRegistration(interaction, targetVoiceChannelId, member);
 }
 
-async function handleRoleSelection(interaction: StringSelectMenuInteraction) {
-  const [prefix, type, userId, mode = "register"] =
-    interaction.customId.split(":");
-  if (prefix !== "mvr" || type !== "role") return;
-  const voiceChannelId = interaction.customId.split(":")[4];
-
-  if (interaction.user.id !== userId) {
-    await interaction.editReply({
-      content: "Este registro pertenece a otra persona. Pulsa el botón para iniciar el tuyo.",
-    });
-    return;
-  }
-
-  const role = interaction.values[0];
-  if (!role) {
-    await interaction.editReply({
-      content: "No se recibió un rol válido. Vuelve a seleccionar una opción.",
-    });
-    return;
-  }
-
-  const guildId = interaction.guildId ?? "";
-  const registrationMode = mode === "change" ? "change" : "register";
-  const member = guildId ? await getGuildMember(guildId, userId) : null;
-  const hasActiveSession = Boolean(
-    voiceChannelId &&
-      farmingSessions.has(farmingSessionKey(guildId, voiceChannelId)),
+function getPendingFlow(
+  interaction: ButtonInteraction,
+  flowId: string | undefined,
+) {
+  if (!interaction.guildId || !flowId) return undefined;
+  const pending = pendingRegistrations.get(
+    pendingKey(interaction.guildId, interaction.user.id),
   );
-  if (!hasActiveSession) {
-    await interaction.editReply({
-      content: "La sala de farmeo se encuentra cerrada. No se aceptan interacciones.",
-      components: [],
-    });
+  return isPendingValid(pending) && pending.flowId === flowId
+    ? pending
+    : undefined;
+}
+
+async function updateButtonScreen(
+  interaction: ButtonInteraction,
+  content: string,
+  embed?: EmbedBuilder,
+  components: ActionRowBuilder<ButtonBuilder>[] = [],
+) {
+  const payload = {
+    content,
+    embeds: embed ? [embed] : [],
+    components,
+  };
+  if (interaction.deferred || interaction.replied) {
+    await interaction.editReply(payload);
+  } else {
+    await interaction.update(payload);
+  }
+}
+
+async function updateRoleSelectionScreen(
+  interaction: ButtonInteraction,
+  pending: PendingRegistration,
+  content = "",
+) {
+  const guildId = interaction.guildId;
+  if (!guildId) {
+    await updateButtonScreen(interaction, "Este registro solo funciona dentro de un servidor.");
     return;
   }
-  if (member?.voice.channelId !== voiceChannelId) {
-    await interaction.editReply({
-      content: "Debes estar en el canal de voz de esta sala para continuar.",
-      components: [],
-    });
-    return;
-  }
-
-  pendingRegistrations.set(pendingKey(guildId, userId), {
-    role,
-    createdAt: Date.now(),
-    mode: registrationMode,
-    voiceChannelId,
-  });
-
-  await interaction.editReply({
-    content: `Rol seleccionado: **${role}**\nAhora selecciona tu personaje:`,
-    components: buildCharacterMenus(
-      userId,
+  await updateButtonScreen(
+    interaction,
+    content,
+    buildRoleSelectionEmbed(
+      interaction.user.id,
+      interaction.user.displayAvatarURL(),
       guildId,
-      role,
-      registrationMode,
-      voiceChannelId,
+      pending.voiceChannelId,
+      pending.mode,
     ),
-  });
+    buildRoleButtons(
+      pending.flowId,
+      interaction.user.id,
+      guildId,
+      pending.voiceChannelId,
+      pending.mode,
+    ),
+  );
+}
+
+async function updateCharacterSelectionScreen(
+  interaction: ButtonInteraction,
+  pending: PendingRegistration,
+  page: number,
+  content = "",
+) {
+  const guildId = interaction.guildId;
+  if (!guildId || !pending.role) {
+    await updateButtonScreen(
+      interaction,
+      "Tu selección expiró. Vuelve a iniciar el registro desde una sala activa.",
+    );
+    return;
+  }
+  const selection = buildCharacterSelectionComponents(
+    pending.flowId,
+    interaction.user.id,
+    guildId,
+    pending.voiceChannelId,
+    pending.role,
+    page,
+  );
+  await updateButtonScreen(
+    interaction,
+    content,
+    selection.embed,
+    selection.components,
+  );
+}
+
+async function validatePendingSession(
+  interaction: ButtonInteraction,
+  pending: PendingRegistration,
+) {
+  const guildId = interaction.guildId;
+  if (
+    !guildId ||
+    !farmingSessions.has(
+      farmingSessionKey(guildId, pending.voiceChannelId),
+    )
+  ) {
+    return "La sala de farmeo se encuentra cerrada. No se aceptan interacciones.";
+  }
+  if (!isAllowedChannel(pending.voiceChannelId)) {
+    return "Debes estar en un canal de voz permitido para continuar.";
+  }
+  const member = await getGuildMember(guildId, interaction.user.id);
+  if (!hasAuthorizedRole(member)) return ACCESS_DENIED_MESSAGE;
+  if (member?.voice.channelId !== pending.voiceChannelId) {
+    return "Debes estar en el canal de voz de esta sala para continuar.";
+  }
+  return undefined;
+}
+
+async function handleRoleButton(interaction: ButtonInteraction) {
+  const [, , flowId, roleValue] = interaction.customId.split(":");
+  const pending = getPendingFlow(interaction, flowId);
+  const role = ROLE_ORDER.find((candidate) => candidate === roleValue);
+  const guildId = interaction.guildId;
+  if (!pending || pending.role || !role || !guildId) {
+    await updateButtonScreen(
+      interaction,
+      "Esta selección ya no está activa. Vuelve a iniciar el registro.",
+    );
+    return;
+  }
+
+  const sessionError = await validatePendingSession(interaction, pending);
+  if (sessionError) {
+    await updateButtonScreen(interaction, sessionError);
+    return;
+  }
+  if (
+    pending.mode === "register" &&
+    registrations.has(registrationKey(guildId, interaction.user.id))
+  ) {
+    await updateButtonScreen(
+      interaction,
+      "Ya tienes un registro activo. Usa `/cambiar_rol` para modificarlo.",
+    );
+    return;
+  }
+  if (
+    pending.mode === "register" &&
+    getRoleAvailability(
+      role,
+      guildId,
+      pending.voiceChannelId,
+      interaction.user.id,
+      pending.mode,
+    ) <= 0
+  ) {
+    await updateRoleSelectionScreen(
+      interaction,
+      pending,
+      "Ese rol ya no tiene cupos disponibles. Elige otro.",
+    );
+    return;
+  }
+
+  pending.role = role;
+  pending.createdAt = Date.now();
+  await updateCharacterSelectionScreen(interaction, pending, 1);
+}
+
+async function handleCharacterPageButton(interaction: ButtonInteraction) {
+  const [, , flowId, requestedPage] = interaction.customId.split(":");
+  const pending = getPendingFlow(interaction, flowId);
+  const page = Number(requestedPage);
+  if (!pending || !pending.role || !Number.isInteger(page)) {
+    await updateButtonScreen(
+      interaction,
+      "Esta selección ya no está activa. Vuelve a iniciar el registro.",
+    );
+    return;
+  }
+  const sessionError = await validatePendingSession(interaction, pending);
+  if (sessionError) {
+    await updateButtonScreen(interaction, sessionError);
+    return;
+  }
+  pending.createdAt = Date.now();
+  await updateCharacterSelectionScreen(interaction, pending, page);
+}
+
+async function handleBackToRolesButton(interaction: ButtonInteraction) {
+  const [, , flowId] = interaction.customId.split(":");
+  const pending = getPendingFlow(interaction, flowId);
+  if (!pending) {
+    await updateButtonScreen(
+      interaction,
+      "Esta selección ya no está activa. Vuelve a iniciar el registro.",
+    );
+    return;
+  }
+  const sessionError = await validatePendingSession(interaction, pending);
+  if (sessionError) {
+    await updateButtonScreen(interaction, sessionError);
+    return;
+  }
+  pending.role = undefined;
+  pending.createdAt = Date.now();
+  await updateRoleSelectionScreen(interaction, pending);
 }
 
 async function handleChangeRoleCommand(
@@ -1540,142 +1906,155 @@ async function handleChangeRoleCommand(
     return;
   }
 
+  const flowId = interaction.id;
   pendingRegistrations.set(pendingKey(guildId, interaction.user.id), {
-    role: registration.role,
     createdAt: Date.now(),
     mode: "change",
+    flowId,
     voiceChannelId: voiceChannel.id,
   });
 
   await interaction.editReply({
-    content:
-      `Registro actual: **${registration.role} · ${registration.character}**.\n` +
-      "Selecciona tu nuevo rol:",
-    components: [
-      buildRoleMenu(interaction.user.id, "change", voiceChannel.id),
+    content: "",
+    embeds: [
+      buildRoleSelectionEmbed(
+        interaction.user.id,
+        interaction.user.displayAvatarURL(),
+        guildId,
+        voiceChannel.id,
+        "change",
+      ).setFooter({
+        text: `Registro actual: ${registration.role} · ${registration.character}`,
+      }),
     ],
+    components: buildRoleButtons(
+      flowId,
+      interaction.user.id,
+      guildId,
+      voiceChannel.id,
+      "change",
+    ),
   });
 }
 
-async function handleCharacterSelection(interaction: StringSelectMenuInteraction) {
-  const [prefix, type, userId, mode = "register"] =
-    interaction.customId.split(":");
-  if (prefix !== "mvr" || type !== "character") return;
-  const [, , , , , voiceChannelId] = interaction.customId.split(":");
-
-  if (interaction.user.id !== userId) {
-    await interaction.editReply({
-      content: "Este registro pertenece a otra persona. Pulsa el botón para iniciar el tuyo.",
-    });
+async function handleCharacterButton(interaction: ButtonInteraction) {
+  const [, , flowId, encodedCharacter] = interaction.customId.split(":");
+  const pending = getPendingFlow(interaction, flowId);
+  const guildId = interaction.guildId;
+  if (!pending || !pending.role || !guildId || !encodedCharacter) {
+    await updateButtonScreen(
+      interaction,
+      "Tu selección expiró. Vuelve a iniciar el registro desde una sala activa.",
+    );
     return;
   }
 
-  const pending = pendingRegistrations.get(
-    pendingKey(interaction.guildId ?? "", userId),
+  const characterName = decodeURIComponent(encodedCharacter);
+  const character = CHARACTERS_LIST[pending.role].find(
+    (option) => option.value === characterName,
   );
-  if (!isPendingValid(pending)) {
-    if (!interaction.deferred && !interaction.replied) {
-      await interaction.deferUpdate();
-    }
-    await interaction.editReply({
-      content: "Tu selección expiró. Vuelve a pulsar el botón de registro de una sala activa.",
-      components: [],
-    });
+  if (!character) {
+    await updateButtonScreen(interaction, "Ese personaje no está disponible para el rol seleccionado.");
     return;
   }
 
-  const character = interaction.values[0];
-  if (!character || !pending) {
-    if (!interaction.deferred && !interaction.replied) {
-      await interaction.deferUpdate();
-    }
-    await interaction.editReply({
-      content: "No se recibió un personaje válido. Vuelve a seleccionarlo.",
-      components: [],
-    });
+  if (
+    !farmingSessions.has(
+      farmingSessionKey(guildId, pending.voiceChannelId),
+    )
+  ) {
+    await updateButtonScreen(interaction, "La sala de farmeo se encuentra cerrada. No se aceptan registros.");
     return;
   }
-
-  const requestedMode = mode === "change" ? "change" : "register";
-  if (pending.mode !== requestedMode) {
-    if (!interaction.deferred && !interaction.replied) {
-      await interaction.deferUpdate();
-    }
-    await interaction.editReply({
-      content: "Esta selección ya no está activa. Vuelve a iniciar la acción desde el menú actual.",
-      components: [],
-    });
-    return;
-  }
-
-  const guildId = interaction.guildId ?? "";
-  const hasActiveSession = Boolean(
-    voiceChannelId &&
-      pending.voiceChannelId === voiceChannelId &&
-      farmingSessions.has(farmingSessionKey(guildId, voiceChannelId)),
+  const occupiedCharacters = getOccupiedCharacters(
+    guildId,
+    pending.voiceChannelId,
+    interaction.user.id,
   );
-  if (!hasActiveSession) {
-    if (!interaction.deferred && !interaction.replied) {
-      await interaction.deferUpdate();
-    }
-    await interaction.editReply({
-      content: "La sala de farmeo se encuentra cerrada. No se aceptan interacciones.",
-      components: [],
-    });
+  if (occupiedCharacters.has(character.value)) {
+    const sortedCharacters = getSortedCharacters(pending.role);
+    const characterIndex = sortedCharacters.findIndex(
+      (option) => option.value === character.value,
+    );
+    const page = Math.floor(characterIndex / CHARACTERS_PER_PAGE) + 1;
+    await updateCharacterSelectionScreen(
+      interaction,
+      pending,
+      page,
+      `${character.name} acaba de ser ocupado. Elige otro personaje.`,
+    );
     return;
   }
 
-  if (pending.mode === "change") {
-    const member = guildId ? await getGuildMember(guildId, userId) : null;
-    if (member?.voice.channelId !== voiceChannelId) {
-      await interaction.editReply({
-        content: "Debes estar en el canal de voz de esta sala para continuar.",
-        components: [],
-      });
-      return;
-    }
-
-    const key = registrationKey(interaction.guildId ?? "", userId);
-    const existingRegistration = registrations.get(key);
-    if (!existingRegistration) {
-      await interaction.editReply({
-        content:
-          "No tienes un registro activo. Pulsa el botón de registro para comenzar.",
-        components: [],
-      });
-      return;
-    }
-
-    existingRegistration.role = pending.role;
-    existingRegistration.character = character;
-    pendingRegistrations.delete(key);
-
-    await interaction.editReply({
-      content:
-        `Cambio realizado: ahora eres **${existingRegistration.role} · ${existingRegistration.character}**.\n` +
-        "Tu ID de juego se mantuvo sin cambios.",
-      components: [],
-    });
-    await deleteRegistrationPanel(interaction.guildId ?? "", userId);
-    await publishRoster(existingRegistration);
-    return;
-  }
-
-  await interaction.showModal(
-    buildRegistrationModal(
-      userId,
-      pending.role,
-      character,
+  if (pending.mode === "register") {
+    const capacity = getChannelCapacity(
+      guildId,
       pending.voiceChannelId,
-    ),
-  );
+      interaction.user.id,
+    );
+    if (!capacity.available) {
+      await updateCharacterSelectionScreen(
+        interaction,
+        pending,
+        1,
+        `La sala ya está llena: ${capacity.playerCount}/${MAX_PLAYERS} jugadores.`,
+      );
+      return;
+    }
+    if (registrations.has(registrationKey(guildId, interaction.user.id))) {
+      await updateButtonScreen(
+        interaction,
+        "Ya tienes un registro activo. Usa `/cambiar_rol` para modificarlo.",
+      );
+      return;
+    }
+    pending.createdAt = Date.now();
+    await interaction.showModal(
+      buildRegistrationModal(
+        interaction.user.id,
+        pending.flowId,
+        character.value,
+      ),
+    );
+    return;
+  }
+
+  const sessionError = await validatePendingSession(interaction, pending);
+  if (sessionError) {
+    await updateButtonScreen(interaction, sessionError);
+    return;
+  }
+  const key = registrationKey(guildId, interaction.user.id);
+  const existingRegistration = registrations.get(key);
+  if (
+    !existingRegistration ||
+    existingRegistration.voiceChannelId !== pending.voiceChannelId
+  ) {
+    await updateButtonScreen(
+      interaction,
+      "No tienes un registro activo en esta sala. Pulsa el botón de registro para comenzar.",
+    );
+    return;
+  }
+  existingRegistration.role = pending.role;
+  existingRegistration.character = character.value;
+  pendingRegistrations.delete(key);
+
+  await interaction.editReply({
+    content:
+      `Cambio realizado: ahora eres **${existingRegistration.role} · ${existingRegistration.character}**.\n` +
+      "Tu ID de juego se mantuvo sin cambios.",
+    embeds: [],
+    components: [],
+  });
+  await deleteRegistrationPanel(guildId, interaction.user.id);
+  await publishRoster(existingRegistration);
 }
 
 async function handleModalSubmit(interaction: ModalSubmitInteraction) {
-  const [prefix, type, userId, encodedRole, encodedCharacter] =
+  const [prefix, type, userId, flowId, encodedCharacter] =
     interaction.customId.split(":");
   if (prefix !== "mvr" || type !== "submit") return;
-  const sessionVoiceChannelId = interaction.customId.split(":")[5];
 
   if (interaction.user.id !== userId) {
     await interaction.editReply({
@@ -1691,12 +2070,29 @@ async function handleModalSubmit(interaction: ModalSubmitInteraction) {
     });
     return;
   }
-  const session = sessionVoiceChannelId
-    ? farmingSessions.get(
-        farmingSessionKey(guildId, sessionVoiceChannelId),
-      )
-    : undefined;
+  const pending = pendingRegistrations.get(pendingKey(guildId, userId));
+  if (
+    !isPendingValid(pending) ||
+    !flowId ||
+    pending.flowId !== flowId ||
+    pending.mode !== "register" ||
+    !pending.role
+  ) {
+    await interaction.editReply({
+      content: "Tu selección expiró. Vuelve a iniciar el registro desde una sala activa.",
+    });
+    return;
+  }
+  const role = pending.role;
+  const character = encodedCharacter
+    ? decodeURIComponent(encodedCharacter)
+    : "";
+  const voiceChannelId = pending.voiceChannelId;
+  const session = farmingSessions.get(
+    farmingSessionKey(guildId, voiceChannelId),
+  );
   if (!session) {
+    pendingRegistrations.delete(pendingKey(guildId, userId));
     await interaction.editReply({
       content: "La sala de farmeo se encuentra cerrada. No se aceptan registros.",
     });
@@ -1717,7 +2113,11 @@ async function handleModalSubmit(interaction: ModalSubmitInteraction) {
 
   const member = await getGuildMember(guildId, userId);
   const voiceChannel = member?.voice.channel;
-  if (!voiceChannel || voiceChannel.id !== sessionVoiceChannelId) {
+  if (!hasAuthorizedRole(member)) {
+    await interaction.editReply({ content: ACCESS_DENIED_MESSAGE });
+    return;
+  }
+  if (!voiceChannel || voiceChannel.id !== voiceChannelId) {
     await interaction.editReply({
       content: "Debes estar en el canal de voz de esta sala para completar el registro.",
     });
@@ -1739,11 +2139,8 @@ async function handleModalSubmit(interaction: ModalSubmitInteraction) {
     return;
   }
 
-  const gameId = interaction.fields.getTextInputValue("game_id").trim();
-  const role = decodeURIComponent(encodedRole);
-  const character = decodeURIComponent(encodedCharacter);
   if (
-    !CHARACTERS_LIST[role as CharacterRole]?.some(
+    !CHARACTERS_LIST[role]?.some(
       (option) => option.value === character,
     )
   ) {
@@ -1753,6 +2150,30 @@ async function handleModalSubmit(interaction: ModalSubmitInteraction) {
     return;
   }
 
+  if (
+    getOccupiedCharacters(guildId, voiceChannel.id, userId).has(character)
+  ) {
+    pending.createdAt = Date.now();
+    const characterIndex = getSortedCharacters(role).findIndex(
+      (option) => option.value === character,
+    );
+    const selection = buildCharacterSelectionComponents(
+      pending.flowId,
+      userId,
+      guildId,
+      voiceChannel.id,
+      role,
+      Math.floor(characterIndex / CHARACTERS_PER_PAGE) + 1,
+    );
+    await interaction.editReply({
+      content: `El personaje **${character}** ya fue ocupado por otro jugador. Elige otro.`,
+      embeds: [selection.embed],
+      components: selection.components,
+    });
+    return;
+  }
+
+  const gameId = interaction.fields.getTextInputValue("game_id").trim();
   const registration: PlayerRegistration = {
     guildId,
     voiceChannelId: voiceChannel.id,
@@ -1783,18 +2204,25 @@ async function handleModalSubmit(interaction: ModalSubmitInteraction) {
 async function handleInteraction(interaction: Interaction) {
   const isSupportedInteraction =
     (interaction.isChatInputCommand() &&
-      ["start", "cambiar_rol", "stop", "noafk"].includes(
+      ["start", "cambiar_rol", "stop", "noafk", "horarios"].includes(
         interaction.commandName,
       )) ||
     (interaction.isButton() &&
       (interaction.customId === "mvr:register" ||
-        interaction.customId.startsWith("mvr:session-register:"))) ||
+        interaction.customId.startsWith("mvr:session-register:") ||
+        interaction.customId.startsWith("mvr:role:") ||
+        interaction.customId.startsWith("mvr:page:") ||
+        interaction.customId.startsWith("mvr:back:") ||
+        interaction.customId.startsWith("mvr:character:"))) ||
     (interaction.isStringSelectMenu() &&
       (interaction.customId.startsWith("mvr:role:") ||
         interaction.customId.startsWith("mvr:character:"))) ||
     (interaction.isModalSubmit() &&
       interaction.customId.startsWith("mvr:submit:"));
   if (!isSupportedInteraction) return;
+  const isHorariosCommand =
+    interaction.isChatInputCommand() &&
+    interaction.commandName === "horarios";
 
   if (
     interaction.user.bot ||
@@ -1805,7 +2233,10 @@ async function handleInteraction(interaction: Interaction) {
   }
 
   try {
-    if (!interaction.guildId || !isAllowedChannel(interaction.channelId)) {
+    if (
+      !interaction.guildId ||
+      (!isHorariosCommand && !isAllowedChannel(interaction.channelId))
+    ) {
       if (interaction.isRepliable()) {
         await interaction.reply({
           content: "Este comando solo está disponible en los canales permitidos del servidor.",
@@ -1816,22 +2247,33 @@ async function handleInteraction(interaction: Interaction) {
     }
 
     if (interaction.isChatInputCommand()) {
-      await interaction.deferReply({ ephemeral: true });
+      if (isHorariosCommand) {
+        await interaction.deferReply();
+      } else {
+        await interaction.deferReply({ ephemeral: true });
+      }
     } else if (interaction.isButton()) {
-      await interaction.deferReply({ ephemeral: true });
-    } else if (interaction.isStringSelectMenu()) {
-      const [, , targetUserId, mode] = interaction.customId.split(":");
-      const belongsToAnotherUser = interaction.user.id !== targetUserId;
+      const [, action, flowId] = interaction.customId.split(":");
+      const pending = flowId
+        ? pendingRegistrations.get(
+            pendingKey(interaction.guildId ?? "", interaction.user.id),
+          )
+        : undefined;
       const opensRegistrationModal =
-        interaction.customId.startsWith("mvr:character:") &&
-        mode !== "change" &&
-        !belongsToAnotherUser;
-
-      if (belongsToAnotherUser) {
+        action === "character" &&
+        isPendingValid(pending) &&
+        pending.flowId === flowId &&
+        pending.mode === "register";
+      const opensFromPublicPanel =
+        interaction.customId === "mvr:register" ||
+        interaction.customId.startsWith("mvr:session-register:");
+      if (opensFromPublicPanel) {
         await interaction.deferReply({ ephemeral: true });
       } else if (!opensRegistrationModal) {
         await interaction.deferUpdate();
       }
+    } else if (interaction.isStringSelectMenu()) {
+      await interaction.deferReply({ ephemeral: true });
     } else if (interaction.isModalSubmit()) {
       await interaction.deferReply({ ephemeral: true });
     }
@@ -1847,6 +2289,7 @@ async function handleInteraction(interaction: Interaction) {
       : null;
     const hasAccess =
       isNoAfkCommand ||
+      isHorariosCommand ||
       (isStopCommand
         ? Boolean(
           stopMember &&
@@ -1891,6 +2334,10 @@ async function handleInteraction(interaction: Interaction) {
         await runInteractionHandler(interaction, "noafk command", async () => {
           await interaction.editReply({ embeds: [buildNoAfkEmbed()] });
         });
+      } else if (interaction.commandName === "horarios") {
+        await runInteractionHandler(interaction, "horarios command", async () => {
+          await interaction.editReply({ embeds: [buildSchedulesEmbed()] });
+        });
       }
     } else if (interaction.isButton()) {
       await runInteractionHandler(
@@ -1899,19 +2346,16 @@ async function handleInteraction(interaction: Interaction) {
         () => handleButtonInteraction(interaction),
       );
     } else if (interaction.isStringSelectMenu()) {
-      if (interaction.customId.startsWith("mvr:role:")) {
-        await runInteractionHandler(
-          interaction,
-          "role selection handler",
-          () => handleRoleSelection(interaction),
-        );
-      } else if (interaction.customId.startsWith("mvr:character:")) {
-        await runInteractionHandler(
-          interaction,
-          "character selection handler",
-          () => handleCharacterSelection(interaction),
-        );
-      }
+      await runInteractionHandler(
+        interaction,
+        "legacy registration menu handler",
+        async () => {
+          await interaction.editReply({
+            content:
+              "Este menú anterior ya no está vigente. Pulsa el botón de registro de una sala activa para empezar de nuevo.",
+          });
+        },
+      );
     } else if (interaction.isModalSubmit()) {
       await runInteractionHandler(
         interaction,
@@ -1998,13 +2442,13 @@ async function registerGuildCommands(
   try {
     await client.rest.put(
       Routes.applicationGuildCommands(applicationId, guildId),
-      { body: [...BOT_SLASH_COMMANDS] },
+      { body: [...GUILD_SLASH_COMMANDS] },
     );
     logger.info(
       {
         applicationId,
         guildId,
-        commandNames: BOT_SLASH_COMMANDS.map((command) => command.name),
+        commandNames: GUILD_SLASH_COMMANDS.map((command) => command.name),
       },
       "Guild Discord application commands registered",
     );
@@ -2015,7 +2459,7 @@ async function registerGuildCommands(
         err: error,
         applicationId,
         guildId,
-        commandNames: BOT_SLASH_COMMANDS.map((command) => command.name),
+        commandNames: GUILD_SLASH_COMMANDS.map((command) => command.name),
       },
       "Could not register guild Discord application commands",
     );
@@ -2035,8 +2479,8 @@ async function registerBotCommands(applicationId: string) {
   );
   if (registeredGuildIds.length > 0) {
     console.log(
-      "Comandos registrados:",
-      BOT_SLASH_COMMANDS.map((command) => command.name),
+      "Comandos de servidor registrados:",
+      GUILD_SLASH_COMMANDS.map((command) => command.name),
       "Guilds:",
       registeredGuildIds,
     );
