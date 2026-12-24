@@ -201,6 +201,7 @@ function character(role: CharacterRole, name: string) {
 const CHARACTERS_LIST: Record<CharacterRole, CharacterOption[]> = {
   Vanguard: [
     character("Vanguard", "Hulk"),
+    character("Vanguard", "Dracula"),
     character("Vanguard", "Venom"),
     character("Vanguard", "The Hood"),
     character("Vanguard", "Peni Parker"),
