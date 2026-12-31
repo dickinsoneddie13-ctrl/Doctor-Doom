@@ -370,7 +370,6 @@ function getRegionTime(date: Date, timeZone: string) {
 }
 
 const MAX_PER_ROLE = 4;
-const MAX_PLAYERS = 12;
 
 const GREEN_ANIMATED_EMOJI = "<a:verde:1588067136687841451>";
 const RED_ANIMATED_EMOJI = "<a:rojo:1588067228350414958>";
