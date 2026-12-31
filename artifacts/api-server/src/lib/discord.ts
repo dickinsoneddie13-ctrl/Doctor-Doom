@@ -329,48 +329,76 @@ const GUILD_SLASH_COMMANDS = BOT_SLASH_COMMANDS.filter(
 );
 
 const SERVER_TIME_REGIONS = [
+  { city: "Oregon", timeZone: "America/Los_Angeles", flag: "🇺🇸" },
+  { city: "Dallas", timeZone: "America/Chicago", flag: "🇺🇸" },
+  { city: "Virginia", timeZone: "America/New_York", flag: "🇺🇸" },
   { city: "São Paulo", timeZone: "America/Sao_Paulo", flag: "🇧🇷" },
-  { city: "Varsovia", timeZone: "Europe/Warsaw", flag: "🇵🇱" },
+  { city: "Frankfurt", timeZone: "Europe/Berlin", flag: "🇩🇪" },
+  { city: "Warsaw", timeZone: "Europe/Warsaw", flag: "🇵🇱" },
   { city: "Dammam", timeZone: "Asia/Riyadh", flag: "🇸🇦" },
-  { city: "Singapur", timeZone: "Asia/Singapore", flag: "🇸🇬" },
+  { city: "Singapore", timeZone: "Asia/Singapore", flag: "🇸🇬" },
   { city: "Tokyo", timeZone: "Asia/Tokyo", flag: "🇯🇵" },
   { city: "Sydney", timeZone: "Australia/Sydney", flag: "🇦🇺" },
 ] as const;
 
 function getRegionTime(date: Date, timeZone: string) {
-  const parts = new Intl.DateTimeFormat("en-GB", {
+  const parts24 = new Intl.DateTimeFormat("en-GB", {
     timeZone,
     hour: "2-digit",
     minute: "2-digit",
     hourCycle: "h23",
   }).formatToParts(date);
-  const hourValue = parts.find((part) => part.type === "hour")?.value;
-  const minuteValue = parts.find((part) => part.type === "minute")?.value;
-  if (hourValue === undefined || minuteValue === undefined) {
+
+  const hour24Value = parts24.find((part) => part.type === "hour")?.value;
+  const minuteValue = parts24.find((part) => part.type === "minute")?.value;
+  if (hour24Value === undefined || minuteValue === undefined) {
     throw new Error(`Could not format local time for ${timeZone}`);
   }
 
-  const hour = Number(hourValue);
+  const hour24 = Number(hour24Value);
+  const formatted12 = new Intl.DateTimeFormat("en-US", {
+    timeZone,
+    hour: "numeric",
+    minute: "2-digit",
+    hour12: true,
+  }).format(date);
+
   return {
-    hour,
-    formatted: `${hourValue}:${minuteValue}`,
+    hour24,
+    formatted: formatted12,
   };
 }
 
+const MAX_PER_ROLE = 4;
+const MAX_PLAYERS = 12;
+
+const GREEN_ANIMATED_EMOJI = "<a:verde:1588067136687841451>";
+const RED_ANIMATED_EMOJI = "<a:rojo:1588067228350414958>";
+
 function buildSchedulesEmbed() {
   const now = new Date();
-  const description = SERVER_TIME_REGIONS.map((region) => {
+  const lines = SERVER_TIME_REGIONS.map((region) => {
     const localTime = getRegionTime(now, region.timeZone);
-    const status = localTime.hour >= 1 && localTime.hour < 7 ? "🟢" : "🔴";
-    return `${status} ${region.flag} **${region.city}:** ${localTime.formatted}`;
-  }).join("\n");
+    const status =
+      localTime.hour24 >= 2 && localTime.hour24 < 7
+        ? GREEN_ANIMATED_EMOJI
+        : RED_ANIMATED_EMOJI;
+    return `${status} ${region.flag} **${region.city}** | \`${localTime.formatted}\``;
+  });
+
+  const description = [
+    "**`!`**",
+    "",
+    ...lines,
+    "",
+    `*queue in ${GREEN_ANIMATED_EMOJI}-marked servers | avoid ${RED_ANIMATED_EMOJI}-marked servers*`,
+  ].join("\n");
 
   return new EmbedBuilder()
-    .setColor(0x3498db)
-    .setTitle("Servidor Regiones Tiempo")
+    .setColor(0x2b2d31)
+    .setTitle("TIMEZONES")
     .setDescription(description);
 }
-
 type PendingRegistration = {
   role?: CharacterRole;
   createdAt: number;
